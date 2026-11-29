@@ -1,5 +1,5 @@
 /*!
- * xq-slide-captcha v1.1.1 (https://xqkeji.cn/demo/xq-slide-captcha)
+ * xq-slide-captcha v1.1.3 (https://xqkeji.cn/demo/xq-slide-captcha)
  * Author xqkeji.cn
  * LICENSE AGPL-3.0-only
  * Copyright 2026 xqkeji.cn
@@ -1392,11 +1392,21 @@
       const parsed = JSON.parse(body);
       const data = unwrap(parsed);
       if (!isValidData(data, this.expectedType)) {
-        throw new Error("\u9A8C\u8BC1\u7801\u6570\u636E\u683C\u5F0F\u4E0D\u6B63\u786E");
+        throw new Error(errorMessage(parsed) ?? "\u9A8C\u8BC1\u7801\u6570\u636E\u683C\u5F0F\u4E0D\u6B63\u786E");
       }
       return data;
     }
   };
+  function errorMessage(value) {
+    if (typeof value !== "object" || value === null) {
+      return null;
+    }
+    const root = value;
+    if (root.code === 200 || root.success === true) {
+      return null;
+    }
+    return typeof root.message === "string" && root.message !== "" ? root.message : null;
+  }
   function unwrap(value) {
     if (typeof value !== "object" || value === null) {
       return value;
@@ -1551,6 +1561,7 @@
       this.busy = false;
       this.passed = false;
       this.token = null;
+      this.challengeId = null;
       this.markWidth = 50;
       this.markTopY = 0;
       this.markOffset = 0;
@@ -1564,10 +1575,12 @@
       this.token = null;
       this.busy = false;
       this.imgLoaded = false;
+      this.challengeId = null;
     }
     beginRefresh() {
       this.imgLoaded = false;
       this.busy = false;
+      this.challengeId = null;
     }
     cancelFrame() {
       if (this.rafId !== null) {
@@ -1625,6 +1638,14 @@
     } catch {
     }
     return error.body ? error.body.slice(0, 100) : fallback;
+  }
+  function buildCheckPayload(data, challengeId) {
+    const payload = { ...data };
+    delete payload.token;
+    if (challengeId) {
+      payload.challenge_id = challengeId;
+    }
+    return payload;
   }
   var Submitter = class {
     constructor(options, transport, outcome) {
@@ -2037,6 +2058,7 @@
       this.successHideTimer = null;
       this.failRefreshTimer = null;
       this.formErrorHandler = null;
+      this.refreshSeq = 0;
       this.outcome = {
         onSuccess: (result) => this.handleSuccess(result),
         onFailure: (message) => this.handleFail(message)
@@ -2130,7 +2152,17 @@
       this.clearFailTimer();
       this.state.beginRefresh();
       this.behaviour.prepareRefresh();
-      this.dataClient.load().then((data) => this.behaviour.applyData(data)).catch((error) => {
+      const seq = ++this.refreshSeq;
+      this.dataClient.load().then((data) => {
+        if (seq !== this.refreshSeq) {
+          return;
+        }
+        this.state.challengeId = data.challenge_id ?? null;
+        return this.behaviour.applyData(data);
+      }).catch((error) => {
+        if (seq !== this.refreshSeq) {
+          return;
+        }
         console.error(`${this.hooks.logPrefix}: \u83B7\u53D6\u9A8C\u8BC1\u7801\u5931\u8D25`, error);
         this.behaviour.onDataError?.();
         const reason = error instanceof Error ? error.message : this.options.failText;
@@ -2138,6 +2170,7 @@
         this.state.busy = false;
         this.state.passed = false;
         this.state.token = null;
+        this.state.challengeId = null;
         this.hiddenInput.block();
         this.callbacks.emit("fail", reason);
       });
@@ -2208,7 +2241,7 @@
       }
     }
     submit(data) {
-      this.submitter.submit(data);
+      this.submitter.submit(buildCheckPayload(data, this.state.challengeId));
     }
     emitRefresh() {
       this.callbacks.emit("refresh", this.hooks.type, false);
@@ -2233,6 +2266,7 @@
       this.state.busy = false;
       this.state.passed = false;
       this.state.token = null;
+      this.state.challengeId = null;
       this.hiddenInput.block();
       this.behaviour.markFailures();
       this.modal.shake();
@@ -2377,7 +2411,7 @@
         return;
       }
       const wrap = this.dom.query(SEL.canvasWrap);
-      const width = wrap?.getBoundingClientRect().width || canvas.getBoundingClientRect().width || canvas.width;
+      const width = canvas.getBoundingClientRect().width || wrap?.clientWidth || canvas.width;
       this.state.scale = width / canvas.width;
       this.state.invScale = canvas.width / width;
     }
@@ -2957,12 +2991,18 @@
       })
     );
     body.append(wrap);
-    const error = el("div", "alert alert-danger fade xq-captcha-alert-error", { role: "alert" });
-    const success = el("div", "alert alert-success fade xq-captcha-alert-success", {
-      role: "status"
-    });
-    error.style.display = "none";
-    success.style.display = "none";
+    const error = el(
+      "div",
+      "alert alert-danger fade xq-captcha-alert-error small text-center mt-2 mb-0",
+      { role: "alert" }
+    );
+    error.hidden = true;
+    const success = el(
+      "div",
+      "alert alert-success fade xq-captcha-alert-success small text-center mt-2 mb-0",
+      { role: "status" }
+    );
+    success.hidden = true;
     body.append(error, success);
     const slide = el("div", `${SEL.slideArea.slice(1)} position-relative w-100 overflow-hidden rounded-pill border`);
     const block = el(
@@ -3040,8 +3080,8 @@
       this.loading = new Loading(this.ctx.dom);
       this.slider = new Slider(this.ctx.dom, this.ctx.state, this.layer, (offset, track) => {
         this.ctx.submit({
-          captcha_r: offset,
-          slide_track: track
+          offset,
+          track
         });
       });
     }
@@ -3080,10 +3120,7 @@
         const image = await loadImage(data.image_base64);
         this.canvas.setVisible(true);
         this.canvas.measure();
-        this.ctx.state.maxOffset = Math.max(
-          0,
-          Math.round((this.ctx.state.imgWidth - this.ctx.state.markWidth) * this.ctx.state.scale)
-        );
+        this.updateMaxOffset();
         this.canvas.drawBackground(image);
         this.canvas.clearMark();
         this.layer.setImage(image);
@@ -3095,6 +3132,17 @@
         this.loading.fail();
       }
     }
+    /**
+     * 滑块最大位移在显示像素空间：缺口最右 = (图片宽度 - 滑块宽度) × 显示缩放。
+     * 不设置会让 slider.move() 把位移钳制到 0，滑块拖不动；
+     * 弹窗真正显示后宽度会变，必须跟着重算，否则右侧缺口拖不到。
+     */
+    updateMaxOffset() {
+      this.ctx.state.maxOffset = Math.max(
+        0,
+        Math.round((this.ctx.state.imgWidth - this.ctx.state.markWidth) * this.ctx.state.scale)
+      );
+    }
     onDataError() {
       this.loading.fail();
     }
@@ -3104,6 +3152,7 @@
     }
     onModalShown() {
       this.canvas.measure();
+      this.updateMaxOffset();
       this.layer.draw();
     }
     get track() {
@@ -3233,7 +3282,7 @@ bootstrap/js/dist/modal.js:
 xq-captcha-core/dist/logic.mjs:
 xq-captcha-core/dist/index.mjs:
   (*!
-   * xq-captcha-core v1.1.1 (https://xqkeji.cn/)
+   * xq-captcha-core v1.1.2 (https://xqkeji.cn/)
    * Author xqkeji.cn
    * LICENSE AGPL-3.0-only
    * Copyright 2026 xqkeji.cn
