@@ -1,5 +1,5 @@
 /*!
- * xq-slide-captcha v1.1.3 (https://xqkeji.cn/demo/xq-slide-captcha)
+ * xq-slide-captcha v2.1.2 (https://xqkeji.cn/demo/xq-slide-captcha)
  * Author xqkeji.cn
  * LICENSE AGPL-3.0-only
  * Copyright 2026 xqkeji.cn
@@ -1380,6 +1380,10 @@
         console.error(`${this.logPrefix}: ${name} \u56DE\u8C03\u629B\u51FA\u5F02\u5E38`, error);
       }
     }
+    /** dispose 后清空所有回调：迟到的响应即使绕过守卫，也再也碰不到宿主代码。 */
+    clear() {
+      this.handlers.clear();
+    }
   };
   var DataClient = class {
     constructor(options, transport, expectedType) {
@@ -1387,12 +1391,16 @@
       this.transport = transport;
       this.expectedType = expectedType;
     }
-    async load() {
-      const body = await this.transport.request("GET", this.options.dataUrl);
+    /** signal 传入本轮的 AbortSignal：换图 / 关闭 / dispose 时在途请求真正取消。 */
+    async load(signal) {
+      const body = await this.transport.request("GET", this.options.dataUrl, void 0, signal);
       const parsed = JSON.parse(body);
       const data = unwrap(parsed);
       if (!isValidData(data, this.expectedType)) {
         throw new Error(errorMessage(parsed) ?? "\u9A8C\u8BC1\u7801\u6570\u636E\u683C\u5F0F\u4E0D\u6B63\u786E");
+      }
+      if (data.success === false) {
+        throw new Error(data.message ?? errorMessage(parsed) ?? "\u9A8C\u8BC1\u7801\u6682\u65F6\u65E0\u6CD5\u83B7\u53D6\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5");
       }
       return data;
     }
@@ -1405,7 +1413,11 @@
     if (root.code === 200 || root.success === true) {
       return null;
     }
-    return typeof root.message === "string" && root.message !== "" ? root.message : null;
+    const payload = typeof root.data === "object" && root.data !== null ? root.data : null;
+    return messageOf(root.message) ?? messageOf(payload?.message);
+  }
+  function messageOf(value) {
+    return typeof value === "string" && value !== "" ? value : null;
   }
   function unwrap(value) {
     if (typeof value !== "object" || value === null) {
@@ -1420,13 +1432,425 @@
       return value;
     }
     return {
-      ...payload,
-      success: true
+      success: true,
+      ...payload
     };
   }
   function isValidData(data, expectedType) {
     return typeof data === "object" && data !== null && typeof data.success === "boolean" && (data.type === expectedType || data.type === null) && typeof data.image_base64 === "string";
   }
+  var HttpError = class extends Error {
+    constructor(status, body) {
+      super(`captcha request failed: ${status}`);
+      this.status = status;
+      this.body = body;
+      this.name = "HttpError";
+    }
+  };
+  var AbortError = class extends Error {
+    constructor(message = "captcha request aborted") {
+      super(message);
+      this.name = "AbortError";
+    }
+  };
+  function isAbortError(error) {
+    return error instanceof AbortError || typeof error === "object" && error !== null && error.name === "AbortError";
+  }
+  var FetchTransport = class {
+    constructor(timeout) {
+      this.timeout = timeout;
+    }
+    async request(method, url, data, signal) {
+      if (signal?.aborted) {
+        throw new AbortError();
+      }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), this.timeout);
+      const onExternalAbort = () => controller.abort();
+      signal?.addEventListener("abort", onExternalAbort, { once: true });
+      let target = url;
+      let body;
+      if (data) {
+        if (method === "GET") {
+          const params = new URLSearchParams(
+            Object.entries(data).map(([key, value]) => [key, String(value)])
+          ).toString();
+          target += (url.includes("?") ? "&" : "?") + params;
+        } else {
+          body = JSON.stringify(data);
+        }
+      }
+      const headers = { Accept: "application/json, text/plain, */*" };
+      if (body !== void 0) {
+        headers["Content-Type"] = "application/json";
+      }
+      try {
+        const response = await fetch(target, {
+          method,
+          body,
+          headers,
+          signal: controller.signal,
+          // 验证码答案存在 PHP 会话里，必须带上同源 Cookie。
+          credentials: "same-origin"
+        });
+        const text2 = await response.text();
+        if (!response.ok) {
+          if (signal?.aborted) {
+            throw new AbortError();
+          }
+          throw new HttpError(response.status, text2);
+        }
+        return text2;
+      } catch (error) {
+        if (error instanceof HttpError || error instanceof AbortError) {
+          throw error;
+        }
+        if (signal?.aborted) {
+          throw new AbortError();
+        }
+        throw new HttpError(controller.signal.aborted ? -1 : 0, "");
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onExternalAbort);
+      }
+    }
+  };
+  var BASE_OPTIONS = {
+    handleDom: ".xq-captcha",
+    dataUrl: "/admin/user/captchadata",
+    checkUrl: "/admin/user/captchacheck",
+    placeholder: "\u70B9\u51FB\u6309\u94AE\u8FDB\u884C\u9A8C\u8BC1",
+    successText: "\u2713 \u9A8C\u8BC1\u6210\u529F",
+    failText: "\u9A8C\u8BC1\u5931\u8D25\uFF0C\u8BF7\u91CD\u8BD5",
+    showClose: true,
+    showRefresh: true,
+    showRipple: true,
+    theme: "auto",
+    inputName: "xq_captcha_token",
+    autoInsertInput: true,
+    guardText: "\u8BF7\u5148\u5B8C\u6210\u4EBA\u673A\u9A8C\u8BC1",
+    legacyOkText: false,
+    timeout: 1e4,
+    copyright: {
+      text: "\xA9 xqkeji.cn",
+      url: "https://xqkeji.cn/",
+      title: "xqkeji.cn"
+    }
+  };
+  function resolveOptions(defaults, overrides = {}) {
+    return {
+      ...defaults,
+      ...overrides,
+      copyright: { ...defaults.copyright, ...overrides.copyright }
+    };
+  }
+  function createTransport(options) {
+    return options.transport ?? new FetchTransport(options.timeout);
+  }
+  var PointRecorder = class {
+    constructor() {
+      this.points = [];
+      this.start = 0;
+    }
+    get samples() {
+      return this.points;
+    }
+    /** 新一轮手势开始：丢弃旧采样，并以此刻作为 t=0 基准。 */
+    begin() {
+      this.points = [];
+      this.start = Date.now();
+    }
+    record(x, y) {
+      this.start || (this.start = Date.now());
+      this.points.push({ x: Math.round(x), y: Math.round(y), t: Date.now() - this.start });
+    }
+    reset() {
+      this.points = [];
+      this.start = 0;
+    }
+  };
+  var ALLOWED = {
+    idle: ["loading", "idle", "disposed"],
+    loading: ["ready", "failed", "loading", "idle", "disposed"],
+    ready: ["submitting", "loading", "idle", "failed", "disposed"],
+    submitting: ["passed", "failed", "loading", "idle", "disposed"],
+    passed: ["loading", "idle", "disposed"],
+    failed: ["loading", "idle", "disposed"],
+    disposed: []
+  };
+  var Round = class {
+    constructor(seq, type, controller = new AbortController()) {
+      this.seq = seq;
+      this.type = type;
+      this.controller = controller;
+      this.challengeId = null;
+      this.settled = false;
+    }
+    get signal() {
+      return this.controller.signal;
+    }
+    get aborted() {
+      return this.controller.signal.aborted;
+    }
+    get roundId() {
+      return this.challengeId ?? `${this.type}#${this.seq}`;
+    }
+    abort() {
+      if (!this.controller.signal.aborted) {
+        this.controller.abort();
+      }
+    }
+  };
+  var RoundController = class {
+    constructor(type, onAbort) {
+      this.type = type;
+      this.onAbort = onAbort;
+      this.round = null;
+      this.seq = 0;
+      this.current = "idle";
+    }
+    get phase() {
+      return this.current;
+    }
+    get disposed() {
+      return this.current === "disposed";
+    }
+    get active() {
+      return this.round;
+    }
+    /** 当前有效轮次的 roundId；还没出图时为 null。 */
+    get roundId() {
+      return this.round?.roundId ?? null;
+    }
+    /** 这个轮次是否仍然是当前轮（旧轮的结果一律作废）。 */
+    isCurrent(round) {
+      return Boolean(round) && round === this.round;
+    }
+    /**
+     * 开启新一轮：先中止上一轮在途请求，再进入 loading。
+     * 已 dispose 则抛错——销毁后的组件不允许再发起任何请求。
+     */
+    begin() {
+      this.assertAlive();
+      const previous = this.round;
+      if (previous && !previous.aborted) {
+        previous.abort();
+        this.onAbort?.(previous);
+      }
+      this.to("loading");
+      this.seq += 1;
+      this.round = new Round(this.seq, this.type);
+      return this.round;
+    }
+    /** 出图成功：记下服务端 challenge_id，本轮进入可作答状态。 */
+    ready(round, challengeId) {
+      if (!this.isCurrent(round) || round.settled) {
+        return false;
+      }
+      round.challengeId = challengeId;
+      this.to("ready");
+      return true;
+    }
+    /**
+     * 提交答案。只有 ready 轮次接受；连点（已在 submitting）返回 false 静默拒绝，
+     * 其余阶段属于逻辑错误，抛错。
+     */
+    submitting(round) {
+      if (!this.isCurrent(round) || round.settled) {
+        return false;
+      }
+      if (this.current === "submitting") {
+        return false;
+      }
+      this.to("submitting");
+      return true;
+    }
+    /** 落定本轮结果。 */
+    settle(round, ok) {
+      if (!this.isCurrent(round) || round.settled) {
+        return false;
+      }
+      this.to(ok ? "passed" : "failed");
+      round.settled = true;
+      return true;
+    }
+    /** 出图 / 图片加载失败：本轮作废，等下一次 refresh。 */
+    fail(round) {
+      if (!this.isCurrent(round) || round.settled) {
+        return false;
+      }
+      this.to("failed");
+      round.settled = true;
+      return true;
+    }
+    /** 回到未出图状态并中止在途请求（hide / reset 前调用）。 */
+    idle() {
+      if (this.disposed) {
+        return;
+      }
+      if (this.round && !this.round.aborted) {
+        this.round.abort();
+        this.onAbort?.(this.round);
+      }
+      this.to("idle");
+    }
+    /** 终态：中止在途请求，之后 begin/ready/settle 一律失效。 */
+    dispose() {
+      if (this.disposed) {
+        return;
+      }
+      if (this.round && !this.round.aborted) {
+        this.round.abort();
+        this.onAbort?.(this.round);
+      }
+      this.round = null;
+      this.to("disposed");
+    }
+    assertAlive() {
+      if (this.disposed) {
+        throw new Error(`captcha round controller is disposed (phase=${this.current})`);
+      }
+    }
+    to(next) {
+      if (!ALLOWED[this.current].includes(next)) {
+        throw new Error(`illegal captcha round transition: ${this.current} -> ${next}`);
+      }
+      this.current = next;
+    }
+  };
+  var DEFAULT_BG = { width: 240, height: 150 };
+  var RoundState = class {
+    constructor(type) {
+      this.type = type;
+      this.imgWidth = DEFAULT_BG.width;
+      this.imgHeight = DEFAULT_BG.height;
+      this.scale = 1;
+      this.invScale = 1;
+      this.imgLoaded = false;
+    }
+    /** 开启全新一次验证（show / reset）。 */
+    beginRound() {
+      this.imgLoaded = false;
+    }
+    /** 换图（refresh）：旧图作废，但弹窗仍在。 */
+    beginRefresh() {
+      this.imgLoaded = false;
+    }
+  };
+  var TokenStore = class {
+    constructor() {
+      this.token = null;
+      this.passed = false;
+    }
+    /** 本轮通过：记下令牌（backend_only 模式下可能没有令牌，只置通过标记）。 */
+    grant(token) {
+      this.passed = true;
+      if (token) {
+        this.token = token;
+      }
+    }
+    /** 本轮作废：清掉令牌与通过标记，表单守卫需要重新拦截。 */
+    revoke() {
+      this.token = null;
+      this.passed = false;
+    }
+  };
+  var LEGACY_OK = /* @__PURE__ */ new Set(["ok", '"ok"', "true", "1"]);
+  function text(value) {
+    return typeof value === "string" && value !== "" ? value : null;
+  }
+  function flag(value) {
+    return typeof value === "boolean" ? value : null;
+  }
+  function record(value) {
+    return typeof value === "object" && value !== null ? value : null;
+  }
+  function isOkSignal(node) {
+    return node.code === 200 || node.status === "ok" || node.status === "success";
+  }
+  function parseCheckResponse(body, fallbackMessage, legacyOkText = false) {
+    let parsed;
+    try {
+      parsed = JSON.parse(body);
+    } catch {
+      parsed = null;
+    }
+    const root = record(parsed);
+    if (!root) {
+      return {
+        success: legacyOkText && LEGACY_OK.has(body.trim().toLowerCase()),
+        token: null,
+        message: fallbackMessage
+      };
+    }
+    const layer = record(root.data) ?? root;
+    const success = flag(layer.success) ?? flag(root.success) ?? (isOkSignal(layer) || isOkSignal(root));
+    return {
+      success,
+      token: text(layer.token) ?? text(root.token),
+      message: text(layer.message) ?? text(layer.error) ?? text(root.message) ?? text(root.error) ?? fallbackMessage
+    };
+  }
+  function failureMessage(error, fallback) {
+    if (!(error instanceof HttpError)) {
+      return fallback;
+    }
+    if (error.status === -1) {
+      return "\u8BF7\u6C42\u8D85\u65F6\uFF0C\u8BF7\u91CD\u8BD5";
+    }
+    if (error.status === 0) {
+      return "\u7F51\u7EDC\u9519\u8BEF\uFF0C\u8BF7\u68C0\u67E5\u7F51\u7EDC\u8FDE\u63A5";
+    }
+    try {
+      const data = JSON.parse(error.body);
+      if (typeof data === "object" && data !== null) {
+        const record2 = data;
+        const message = text(record2.message) ?? text(record2.error);
+        if (message) {
+          return message;
+        }
+      }
+    } catch {
+    }
+    return error.body ? error.body.slice(0, 100) : fallback;
+  }
+  function buildCheckPayload(data, challengeId) {
+    const payload = { ...data };
+    delete payload.token;
+    if (challengeId) {
+      payload.challenge_id = challengeId;
+    }
+    return payload;
+  }
+  var Submitter = class {
+    constructor(options, transport, outcome) {
+      this.options = options;
+      this.transport = transport;
+      this.outcome = outcome;
+    }
+    submit(data, round) {
+      this.transport.request("POST", this.options.checkUrl, data, round.signal).then((body) => {
+        const result = parseCheckResponse(
+          body,
+          this.options.failText,
+          this.options.legacyOkText
+        );
+        if (result.success) {
+          this.outcome.onSuccess(result, round);
+        } else {
+          this.outcome.onFailure(result.message || this.options.failText, round);
+        }
+      }).catch((error) => {
+        if (isAbortError(error) || round.aborted) {
+          return;
+        }
+        this.outcome.onFailure(failureMessage(error, this.options.failText), round);
+      });
+    }
+  };
+
+  // node_modules/xq-captcha-core/dist/index.mjs
+  var import_modal = __toESM(require_modal(), 1);
   var Dom = class {
     constructor() {
       this.cache = /* @__PURE__ */ new Map();
@@ -1464,212 +1888,7 @@
       return Array.from(document.querySelectorAll(selector));
     }
   };
-  var HttpError = class extends Error {
-    constructor(status, body) {
-      super(`captcha request failed: ${status}`);
-      this.status = status;
-      this.body = body;
-      this.name = "HttpError";
-    }
-  };
-  var FetchTransport = class {
-    constructor(timeout) {
-      this.timeout = timeout;
-    }
-    async request(method, url, data) {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), this.timeout);
-      let target = url;
-      let body;
-      if (data) {
-        if (method === "GET") {
-          const params = new URLSearchParams(
-            Object.entries(data).map(([key, value]) => [key, String(value)])
-          ).toString();
-          target += (url.includes("?") ? "&" : "?") + params;
-        } else {
-          body = JSON.stringify(data);
-        }
-      }
-      const headers = { Accept: "application/json, text/plain, */*" };
-      if (body !== void 0) {
-        headers["Content-Type"] = "application/json";
-      }
-      try {
-        const response = await fetch(target, {
-          method,
-          body,
-          headers,
-          signal: controller.signal,
-          // 验证码答案存在 PHP 会话里，必须带上同源 Cookie。
-          credentials: "same-origin"
-        });
-        const text2 = await response.text();
-        if (!response.ok) {
-          throw new HttpError(response.status, text2);
-        }
-        return text2;
-      } catch (error) {
-        if (error instanceof HttpError) {
-          throw error;
-        }
-        throw new HttpError(controller.signal.aborted ? -1 : 0, "");
-      } finally {
-        clearTimeout(timer);
-      }
-    }
-  };
-  var BASE_OPTIONS = {
-    handleDom: ".xq-captcha",
-    dataUrl: "/admin/user/captchadata",
-    checkUrl: "/admin/user/captchacheck",
-    placeholder: "\u70B9\u51FB\u6309\u94AE\u8FDB\u884C\u9A8C\u8BC1",
-    successText: "\u2713 \u9A8C\u8BC1\u6210\u529F",
-    failText: "\u9A8C\u8BC1\u5931\u8D25\uFF0C\u8BF7\u91CD\u8BD5",
-    showClose: true,
-    showRefresh: true,
-    showRipple: true,
-    theme: "auto",
-    inputName: "xq_captcha_token",
-    autoInsertInput: true,
-    guardText: "\u8BF7\u5148\u5B8C\u6210\u4EBA\u673A\u9A8C\u8BC1",
-    timeout: 1e4,
-    copyright: {
-      text: "\xA9 xqkeji.cn",
-      url: "https://xqkeji.cn/",
-      title: "xqkeji.cn"
-    }
-  };
-  function resolveOptions(defaults, overrides = {}) {
-    return {
-      ...defaults,
-      ...overrides,
-      copyright: { ...defaults.copyright, ...overrides.copyright }
-    };
-  }
-  function createTransport(options) {
-    return options.transport ?? new FetchTransport(options.timeout);
-  }
-  var State = class {
-    constructor(type) {
-      this.type = type;
-      this.imgWidth = 240;
-      this.imgHeight = 150;
-      this.scale = 1;
-      this.invScale = 1;
-      this.imgLoaded = false;
-      this.busy = false;
-      this.passed = false;
-      this.token = null;
-      this.challengeId = null;
-      this.markWidth = 50;
-      this.markTopY = 0;
-      this.markOffset = 0;
-      this.maxOffset = 0;
-      this.moving = false;
-      this.rafId = null;
-      this.charCount = 4;
-    }
-    beginRound() {
-      this.passed = false;
-      this.token = null;
-      this.busy = false;
-      this.imgLoaded = false;
-      this.challengeId = null;
-    }
-    beginRefresh() {
-      this.imgLoaded = false;
-      this.busy = false;
-      this.challengeId = null;
-    }
-    cancelFrame() {
-      if (this.rafId !== null) {
-        cancelAnimationFrame(this.rafId);
-        this.rafId = null;
-      }
-    }
-  };
-  var LEGACY_OK = /* @__PURE__ */ new Set(["ok", '"ok"', "true", "1"]);
-  function text(value) {
-    return typeof value === "string" && value !== "" ? value : null;
-  }
-  function parseCheckResponse(body, fallbackMessage) {
-    let parsed;
-    try {
-      parsed = JSON.parse(body);
-    } catch {
-      parsed = null;
-    }
-    if (typeof parsed !== "object" || parsed === null) {
-      return {
-        success: LEGACY_OK.has(body.trim().toLowerCase()),
-        token: null,
-        message: fallbackMessage
-      };
-    }
-    const root = parsed;
-    const payload = typeof root.data === "object" && root.data !== null && !("token" in root) && !("message" in root) ? root.data : root;
-    const success = payload.success === true || root.success === true || payload.code === 200 || root.code === 200 || payload.status === "ok" || root.status === "ok" || payload.status === "success" || root.status === "success";
-    return {
-      success,
-      token: text(payload.token),
-      message: text(payload.message) ?? text(payload.error) ?? text(root.message) ?? fallbackMessage
-    };
-  }
-  function failureMessage(error, fallback) {
-    if (!(error instanceof HttpError)) {
-      return fallback;
-    }
-    if (error.status === -1) {
-      return "\u8BF7\u6C42\u8D85\u65F6\uFF0C\u8BF7\u91CD\u8BD5";
-    }
-    if (error.status === 0) {
-      return "\u7F51\u7EDC\u9519\u8BEF\uFF0C\u8BF7\u68C0\u67E5\u7F51\u7EDC\u8FDE\u63A5";
-    }
-    try {
-      const data = JSON.parse(error.body);
-      if (typeof data === "object" && data !== null) {
-        const record = data;
-        const message = text(record.message) ?? text(record.error);
-        if (message) {
-          return message;
-        }
-      }
-    } catch {
-    }
-    return error.body ? error.body.slice(0, 100) : fallback;
-  }
-  function buildCheckPayload(data, challengeId) {
-    const payload = { ...data };
-    delete payload.token;
-    if (challengeId) {
-      payload.challenge_id = challengeId;
-    }
-    return payload;
-  }
-  var Submitter = class {
-    constructor(options, transport, outcome) {
-      this.options = options;
-      this.transport = transport;
-      this.outcome = outcome;
-    }
-    submit(data) {
-      this.transport.request("POST", this.options.checkUrl, data).then((body) => {
-        const result = parseCheckResponse(body, this.options.failText);
-        if (result.success) {
-          this.outcome.onSuccess(result);
-        } else {
-          this.outcome.onFailure(result.message || this.options.failText);
-        }
-      }).catch((error) => {
-        this.outcome.onFailure(failureMessage(error, this.options.failText));
-      });
-    }
-  };
-
-  // node_modules/xq-captcha-core/dist/index.mjs
-  var import_modal = __toESM(require_modal(), 1);
-  var HiddenInput = class {
+  var FormGuard = class {
     constructor(dom, options) {
       this.dom = dom;
       this.options = options;
@@ -1739,19 +1958,23 @@
       this.fallback = null;
       this.form = null;
     }
-    /** 兼容旧调用：等同 block()，保留 remove 方法名避免外部破坏。 */
-    remove() {
-      this.block();
+    /**
+     * 该节点是否是本实例守卫所属的表单。
+     * 同页多个实例共用同一个 handleDom 选择器，宿主派发表单错误事件时
+     * 只能复位自己那张表单，否则每个实例都会各自重来一遍、各发一次出图请求。
+     */
+    owns(target) {
+      return this.form !== null && this.form === target;
     }
     /** 在触发器所属表单内解析静态守卫元素；找不到则不启用守卫模式。 */
     resolve() {
-      const name = this.options.inputName;
-      if (!name) {
-        return;
-      }
       const trigger = this.dom.queryGlobal(this.options.handleDom);
       if (trigger) {
         this.form = trigger.closest("form");
+      }
+      const name = this.options.inputName;
+      if (!name) {
+        return;
       }
       const scope = this.form ?? document;
       const candidate = scope.querySelector(
@@ -1765,6 +1988,261 @@
       return this.guard?.dataset.xqGuardText || this.options.guardText;
     }
   };
+  function loadImage(src) {
+    return new Promise((resolve, reject) => {
+      const image = new Image();
+      image.onload = () => resolve(image);
+      image.onerror = () => reject(new Error("\u9A8C\u8BC1\u7801\u56FE\u7247\u52A0\u8F7D\u5931\u8D25"));
+      image.src = src;
+    });
+  }
+  function context2d(canvas, willReadFrequently = false) {
+    return canvas.getContext("2d", { willReadFrequently });
+  }
+  var CanvasSurface = class {
+    constructor(dom, state, spec) {
+      this.dom = dom;
+      this.state = state;
+      this.spec = spec;
+    }
+    /** 背景画布。 */
+    get element() {
+      return this.at(0);
+    }
+    at(index) {
+      const selector = this.spec.selectors[index];
+      return selector ? this.dom.query(selector) : null;
+    }
+    /** 画布像素尺寸随后端下发的 bg_width / bg_height 走，坐标换算才不失真。 */
+    resize(width, height) {
+      for (const canvas of this.canvases()) {
+        canvas.width = width;
+        canvas.height = height;
+      }
+    }
+    clear() {
+      for (const canvas of this.canvases()) {
+        this.clearCanvas(canvas);
+      }
+    }
+    /** 只清第 index 张（滑动包换轮时清滑块图层，背景保留到 loading）。 */
+    clearAt(index) {
+      const canvas = this.at(index);
+      if (canvas) {
+        this.clearCanvas(canvas);
+      }
+    }
+    setVisible(visible) {
+      for (const canvas of this.canvases()) {
+        if (this.spec.hide === "visibility") {
+          canvas.style.visibility = visible ? "visible" : "hidden";
+        } else {
+          canvas.style.display = visible ? "block" : "none";
+        }
+      }
+    }
+    /** 必须在画布可见后测量：display:none 时 getBoundingClientRect() 恒为 0。 */
+    measure() {
+      const canvas = this.element;
+      if (!canvas || canvas.width <= 0) {
+        return;
+      }
+      const width = canvas.getBoundingClientRect().width || this.spec.fallbackWidth?.() || canvas.width;
+      this.state.scale = width / canvas.width;
+      this.state.invScale = canvas.width / width;
+    }
+    drawBackground(image) {
+      const canvas = this.element;
+      const ctx = canvas && context2d(canvas);
+      if (!canvas || !ctx) {
+        return;
+      }
+      const { imgWidth, imgHeight } = this.state;
+      ctx.drawImage(image, 0, 0, imgWidth, imgHeight, 0, 0, imgWidth, imgHeight);
+    }
+    canvases() {
+      const found = [];
+      for (const selector of this.spec.selectors) {
+        const canvas = this.dom.query(selector);
+        if (canvas) {
+          found.push(canvas);
+        }
+      }
+      return found;
+    }
+    clearCanvas(canvas) {
+      const ctx = context2d(canvas);
+      if (ctx) {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+      }
+    }
+  };
+  var CaptchaAdapter = class {
+    bindContext(ctx) {
+      this.ctx = ctx;
+    }
+    /** init 时挂载交互监听。 */
+    attach() {
+    }
+    /** dispose 时解绑交互监听。 */
+    detach() {
+    }
+    /** 弹窗关闭：中止进行中的交互（如拖动、待触发的键盘提交）。 */
+    suspend() {
+    }
+    /**
+     * 换图前：默认清空本轮作答并显示加载遮罩；
+     * 需要额外清理（淡出标记、清图层）时覆盖并调用 super.prepareRefresh()。
+     */
+    prepareRefresh() {
+      this.reset();
+      this.ctx.loading.show();
+    }
+    /** 校验失败后的反馈（点选包标出错误点）。 */
+    markFailures() {
+    }
+    /** 失败自动换图前的额外清理。 */
+    beforeRefresh() {
+    }
+    /** 弹窗完全显示后（滑动包需重新测量画布）。 */
+    onShown() {
+    }
+    /** 数据 / 图片不可用时的兜底：默认把遮罩切成失败态。 */
+    onDataError() {
+      this.ctx.loading.fail();
+    }
+    /** 释放适配器自有的定时器与节点。 */
+    destroy() {
+    }
+  };
+  var CanvasAdapter = class extends CaptchaAdapter {
+    constructor() {
+      super(...arguments);
+      this.paintedRound = null;
+      this.background = null;
+      this.handleResize = () => {
+        if (!this.background || this.paintedRound !== this.ctx.roundId) {
+          return;
+        }
+        this.canvas.measure();
+        this.canvas.drawBackground(this.background);
+        this.repaint();
+      };
+    }
+    attach() {
+      window.addEventListener("resize", this.handleResize);
+    }
+    detach() {
+      window.removeEventListener("resize", this.handleResize);
+    }
+    /**
+     * 画后端下发的背景图，返回解码好的图片供子类叠自己的图层。
+     *
+     * 解码失败时让异常抛给门面：本轮判失败、遮罩转错误态，不会画出半张图。
+     * 解码在途时若已换图（轮次变了）就返回 null 且不落笔——旧图盖住新图会让用户照着
+     * 看到的图作答，而校验比对的是最新一轮的答案，必然误判失败。
+     */
+    async paintBackground(data) {
+      const { state } = this.ctx;
+      const roundId = this.ctx.roundId;
+      state.imgWidth = data.bg_width || DEFAULT_BG.width;
+      state.imgHeight = data.bg_height || DEFAULT_BG.height;
+      this.canvas.resize(state.imgWidth, state.imgHeight);
+      this.ctx.emitRefresh();
+      const image = await loadImage(data.image_base64);
+      if (this.ctx.roundId !== roundId) {
+        return null;
+      }
+      this.canvas.setVisible(true);
+      this.canvas.measure();
+      this.canvas.drawBackground(image);
+      this.background = image;
+      this.paintedRound = roundId;
+      return image;
+    }
+    /** 本轮可作答：图片与类型自己的图层都已画好，收起遮罩并打开输入闸门。 */
+    markReady() {
+      if (this.paintedRound !== this.ctx.roundId) {
+        return;
+      }
+      this.ctx.state.imgLoaded = true;
+      this.ctx.loading.hide();
+    }
+    /** 背景重画后子类的自有工序，默认无操作；有叠加层的类型在这里重算几何与图层。 */
+    repaint() {
+    }
+    /** 换图前：收起旧图并亮出加载遮罩。类型自有的清理（淡出标记、清图层）在覆盖里先做。 */
+    clearCanvas() {
+      this.canvas.setVisible(false);
+      this.canvas.clear();
+      this.ctx.loading.show();
+    }
+  };
+  var DEFAULT_ERROR_TEXT = "\u52A0\u8F7D\u5931\u8D25\uFF0C\u8BF7\u5237\u65B0\u91CD\u8BD5";
+  var Loading = class {
+    constructor(dom, spec) {
+      this.dom = dom;
+      this.spec = spec;
+    }
+    show() {
+      const node = this.element;
+      if (!node) {
+        return;
+      }
+      const spinner = document.createElement("div");
+      spinner.className = this.spec.spinnerClass;
+      spinner.setAttribute("role", "status");
+      if (this.spec.srLabel) {
+        const label = document.createElement("span");
+        label.className = "visually-hidden";
+        label.textContent = this.spec.srLabel;
+        spinner.append(label);
+      }
+      const children = [spinner];
+      if (this.spec.caption) {
+        const text2 = document.createElement("span");
+        text2.textContent = this.spec.caption;
+        children.push(text2);
+      }
+      node.replaceChildren(...children);
+      node.classList.remove(this.errorClass);
+      node.classList.remove(this.hiddenClass);
+    }
+    hide() {
+      const node = this.element;
+      if (!node) {
+        return;
+      }
+      node.replaceChildren();
+      node.classList.remove(this.errorClass);
+      node.classList.add(this.hiddenClass);
+    }
+    fail() {
+      const node = this.element;
+      if (!node) {
+        return;
+      }
+      (this.spec.renderError ?? renderDefaultError)(node);
+      node.classList.add(this.errorClass);
+      node.classList.remove(this.hiddenClass);
+    }
+    get element() {
+      return this.dom.query(this.spec.selector);
+    }
+    get errorClass() {
+      return this.spec.errorClass ?? "xq-captcha-loading-error";
+    }
+    get hiddenClass() {
+      return this.spec.hiddenClass ?? "d-none";
+    }
+  };
+  function renderDefaultError(node) {
+    const alert = document.createElement("div");
+    alert.className = "alert alert-danger py-2 small mb-0";
+    alert.setAttribute("role", "alert");
+    alert.textContent = DEFAULT_ERROR_TEXT;
+    node.replaceChildren(alert);
+  }
   var OK_VISIBLE_MS = 3e3;
   var ERROR_VISIBLE_MS = 2e3;
   var FADE_MS = 150;
@@ -1862,7 +2340,18 @@
       }
     }
     open() {
-      this.ensureInstance().show();
+      const element = this.element;
+      if (!element) {
+        return;
+      }
+      if (!this.instance) {
+        this.instance = import_modal.default.getOrCreateInstance(element, {
+          backdrop: true,
+          keyboard: true,
+          focus: true
+        });
+      }
+      this.instance.show();
     }
     close() {
       const element = this.element;
@@ -1896,35 +2385,16 @@
       }
       if (this.hideHandler) {
         element.removeEventListener("hide.bs.modal", this.hideHandler);
+        this.hideHandler = null;
       }
       if (this.shownHandler) {
         element.removeEventListener("shown.bs.modal", this.shownHandler);
+        this.shownHandler = null;
       }
-      const finalize = () => {
-        this.instance?.dispose();
-        element.remove();
-        this.instance = null;
-        this.sweepBackdrop();
-      };
-      if (this.instance && element.classList.contains("show")) {
-        element.addEventListener("hidden.bs.modal", finalize, { once: true });
-        this.instance.hide();
-        window.setTimeout(() => {
-          if (this.instance) {
-            finalize();
-          }
-        }, 600);
-      } else {
-        finalize();
-      }
-    }
-    ensureInstance() {
-      if (this.instance) {
-        return this.instance;
-      }
-      const element = this.element;
-      this.instance = element ? import_modal.default.getOrCreateInstance(element) : null;
-      return this.instance;
+      this.instance?.dispose();
+      this.instance = null;
+      element.remove();
+      this.sweepBackdrop();
     }
     sweepBackdrop() {
       if (document.querySelector(".modal.show")) {
@@ -1943,6 +2413,79 @@
       }
     }
   };
+  function el(tag, className = "", attrs = {}) {
+    const node = document.createElement(tag);
+    if (className) {
+      node.className = className;
+    }
+    for (const [name, value] of Object.entries(attrs)) {
+      node.setAttribute(name, value);
+    }
+    return node;
+  }
+  function buildModalShell(options, spec) {
+    const selector = `#${spec.id}`;
+    const existing = document.querySelector(selector);
+    if (existing) {
+      return existing;
+    }
+    const modal = el("div", ["modal", "fade", spec.rootClass].filter(Boolean).join(" "), {
+      id: spec.id,
+      "data-xq-captcha-kind": spec.kind,
+      ...spec.rootAttrs
+    });
+    const dialog = el("div", ["modal-dialog", "modal-dialog-centered", spec.dialogClass].filter(Boolean).join(" "));
+    const content = el("div", ["modal-content", spec.contentClass].filter(Boolean).join(" "));
+    const header = el("div", "modal-header");
+    const title = el("h5", "modal-title h6", spec.titleId ? { id: spec.titleId } : {});
+    title.textContent = spec.title;
+    header.append(title);
+    if (options.showClose && spec.close) {
+      header.append(
+        el("button", ["btn-close", spec.close.class].filter(Boolean).join(" "), {
+          type: "button",
+          ...spec.close.mode === "dismiss" ? { "data-bs-dismiss": "modal" } : {},
+          "aria-label": spec.close.label ?? "\u5173\u95ED"
+        })
+      );
+    }
+    content.append(header);
+    const body = el("div", "modal-body");
+    body.append(...spec.body.top ?? []);
+    body.append(...buildMessages(spec.messages));
+    body.append(...spec.body.bottom ?? []);
+    content.append(body);
+    const footer = el("div", ["modal-footer", spec.footerClass].filter(Boolean).join(" "));
+    const copyright = el("a", spec.copyrightClass, {
+      href: options.copyright.url,
+      target: "_blank",
+      rel: "noopener noreferrer",
+      title: options.copyright.title
+    });
+    copyright.textContent = options.copyright.text;
+    footer.append(copyright);
+    if (options.showRefresh && spec.refresh) {
+      const refresh = el("button", spec.refresh.class, {
+        type: "button",
+        ...spec.refresh.title ? { title: spec.refresh.title } : {},
+        "aria-label": "\u5237\u65B0\u9A8C\u8BC1\u7801"
+      });
+      refresh.textContent = spec.refresh.text;
+      footer.append(refresh);
+    }
+    content.append(footer);
+    dialog.append(content);
+    modal.append(dialog);
+    document.body.append(modal);
+    return modal;
+  }
+  function buildMessages(selectors) {
+    const error = el("div", selectors.error, { role: "alert" });
+    error.hidden = true;
+    const ok = el("div", selectors.ok, { role: "status" });
+    ok.hidden = true;
+    return [error, ok];
+  }
   var Theme = class {
     constructor(dom, modalSelector) {
       this.dom = dom;
@@ -1979,6 +2522,88 @@
       this.dom.queryGlobal(this.modalSelector)?.setAttribute("data-bs-theme", resolved);
     }
   };
+  var CaptchaDialog = class {
+    constructor(dom, hooks, handlers) {
+      this.dom = dom;
+      this.hooks = hooks;
+      this.handlers = handlers;
+      this.modal = new ModalHost(dom, hooks.modal, hooks.content, hooks.shakeClass, {
+        onUserClose: hooks.closeHook === false ? void 0 : () => this.handlers.onUserClose(),
+        onShown: () => this.handlers.onShown?.()
+      });
+      this.message = new Message(dom, hooks.messages);
+      this.theme = new Theme(dom, hooks.modal);
+    }
+    /**
+     * 挂载并绑定工具按钮。
+     * closeHook 为 false（关闭按钮自己绑）时，hide.bs.modal 不再上报用户关闭，
+     * 但 ModalHost 仍需要区分「程序调用 close()」与「用户点关闭按钮」，
+     * 因此这里把按钮点击直接转成 onUserClose()。
+     */
+    mount() {
+      this.modal.mount();
+      if (this.hooks.refresh) {
+        this.bindButton(this.hooks.refresh, () => this.handlers.onRefresh?.());
+      }
+      if (this.hooks.close) {
+        this.bindButton(this.hooks.close, () => {
+          if (this.hooks.closeHook === false) {
+            this.handlers.onUserClose();
+          } else {
+            this.modal.close();
+          }
+        });
+      }
+    }
+    open() {
+      this.modal.open();
+    }
+    close() {
+      this.modal.close();
+    }
+    shake() {
+      this.modal.shake();
+    }
+    show(text2, ok) {
+      this.message.show(text2, ok);
+    }
+    hideOk() {
+      this.message.hideOk();
+    }
+    /**
+     * 改写提示条文案。提示条由骨架一次性建好、始终可见，
+     * 所以这里只需要写 textContent，不需要复位任何隐藏态。
+     */
+    setHint(text2) {
+      if (this.hooks.hint) {
+        const node = this.dom.query(this.hooks.hint);
+        if (node) {
+          node.textContent = text2;
+        }
+      }
+    }
+    setType(type) {
+      this.modal.setType(type);
+    }
+    applyTheme(theme) {
+      this.theme.apply(theme);
+    }
+    /** 绑定到弹窗内按钮，重复 init 不会二次挂监听。 */
+    bindButton(selector, action) {
+      const attr = this.hooks.boundAttr ?? "xqCaptchaBound";
+      const node = this.dom.query(selector);
+      if (!node || node.dataset[attr] === "1") {
+        return;
+      }
+      node.dataset[attr] = "1";
+      node.addEventListener("click", action);
+    }
+    dispose() {
+      this.message.dispose();
+      this.theme.dispose();
+      this.modal.dispose();
+    }
+  };
   var Trigger = class {
     constructor(dom, options, classes, triggerSelector) {
       this.dom = dom;
@@ -1987,14 +2612,13 @@
       this.triggerSelector = triggerSelector;
       this.bound = /* @__PURE__ */ new Set();
       this.handler = null;
-      this.useBtnSuccess = false;
     }
     bind(onOpen) {
       this.detach();
       this.handler = onOpen;
       for (const node of this.nodes()) {
         node.classList.add("btn", "btn-outline-primary");
-        this.render(node, this.options.placeholder, this.options.showRipple);
+        this.render(node, this.options.placeholder, this.options.showRipple, null);
         this.bound.add(node);
         node.addEventListener("click", onOpen);
       }
@@ -2009,30 +2633,28 @@
       this.handler = null;
     }
     showPlaceholder() {
-      this.renderAll(this.options.placeholder, this.options.showRipple);
+      this.renderAll(this.options.placeholder, this.options.showRipple, null);
     }
     showSuccess() {
-      this.renderAll(this.options.successText, false);
+      this.renderAll(this.options.successText, false, this.classes.success);
     }
     showFail() {
-      this.renderAll(this.options.failText, false);
+      this.renderAll(this.options.failText, false, null);
     }
-    /** 成功后是否使用 btn-success（点选包 true，滑动包用自定义 verified 类）。 */
-    setSuccessStyle(useBtnSuccess) {
-      this.useBtnSuccess = useBtnSuccess;
-    }
-    renderAll(text2, ripple) {
+    renderAll(text2, ripple, success) {
       for (const node of this.nodes()) {
-        this.render(node, text2, ripple);
+        this.render(node, text2, ripple, success);
       }
     }
-    render(node, text2, ripple) {
+    render(node, text2, ripple, success) {
       node.textContent = text2;
-      node.classList.remove(this.classes.verified, "btn-success");
+      node.classList.remove(this.classes.success);
       node.classList.toggle(this.classes.ripple, ripple);
-      if (this.useBtnSuccess) {
-        node.classList.add("btn-success");
-        node.classList.remove("btn-outline-primary");
+      if (this.classes.successSolid) {
+        node.classList.toggle("btn-outline-primary", !success);
+      }
+      if (success) {
+        node.classList.add(success);
       }
     }
     nodes() {
@@ -2042,161 +2664,163 @@
   var SUCCESS_HIDE_MS = 2e3;
   var FAIL_REFRESH_MS = 1200;
   var FORM_ERROR_EVENT = "xq.form.error";
-  var CaptchaBehaviour = class {
-    bindContext(ctx) {
-      this.ctx = ctx;
-      this.onContextReady();
-    }
-    /** 上下文就绪后创建依赖 state/dom 的内部组件。 */
-    onContextReady() {
-    }
-  };
   var BaseCaptcha = class {
-    constructor(behaviour, hooks, options = {}) {
-      this.behaviour = behaviour;
+    constructor(adapter, hooks, options = {}) {
+      this.adapter = adapter;
       this.hooks = hooks;
       this.successHideTimer = null;
       this.failRefreshTimer = null;
       this.formErrorHandler = null;
-      this.refreshSeq = 0;
+      this.disposed = false;
       this.outcome = {
-        onSuccess: (result) => this.handleSuccess(result),
-        onFailure: (message) => this.handleFail(message)
+        onSuccess: (result, round) => this.handleSuccess(result, round),
+        onFailure: (message, round) => this.handleFail(message, round)
       };
       this.options = resolveOptions(hooks.defaultOptions, options);
       this.dom = new Dom();
-      this.state = new State(hooks.type);
+      this.state = new RoundState(hooks.type);
       this.callbacks = new Callbacks(hooks.logPrefix);
-      behaviour.bindContext({
+      this.tokens = new TokenStore();
+      this.rounds = new RoundController(hooks.type);
+      this.loading = new Loading(this.dom, hooks.loading);
+      const rounds = this.rounds;
+      const context = {
         dom: this.dom,
         state: this.state,
         options: this.options,
         type: hooks.type,
-        submit: (data) => this.submit(data),
+        loading: this.loading,
+        get roundId() {
+          return rounds.active?.roundId ?? null;
+        },
+        get phase() {
+          return rounds.phase;
+        },
+        acceptsInput: () => this.state.imgLoaded && rounds.phase === "ready",
+        commit: () => this.commit(),
+        setHint: (text2) => this.dialog.setHint(text2),
         emitRefresh: () => this.emitRefresh()
-      });
-      this.modal = new ModalHost(
+      };
+      this.adapter.bindContext(context);
+      this.dialog = new CaptchaDialog(
         this.dom,
-        hooks.modalSelector,
-        hooks.contentSelector,
-        hooks.shakeClass,
+        hooks.shell,
         {
-          onUserClose: hooks.useModalCloseHook ? () => {
+          onUserClose: () => {
             this.callbacks.emit("close");
-            this.callbacks.emit("hide");
-          } : void 0,
-          onShown: () => this.behaviour.onModalShown?.()
+            this.hide();
+          },
+          onShown: () => this.adapter.onShown(),
+          onRefresh: () => this.refresh()
         }
       );
-      this.message = new Message(this.dom, hooks.messageSelectors);
-      this.theme = new Theme(this.dom, hooks.modalSelector);
-      this.trigger = new Trigger(
-        this.dom,
-        this.options,
-        hooks.triggerClasses,
-        hooks.triggerSelector
-      );
-      this.trigger.setSuccessStyle(hooks.type === "click");
-      this.hiddenInput = new HiddenInput(this.dom, this.options);
+      this.trigger = new Trigger(this.dom, this.options, hooks.trigger.classes, hooks.trigger.selector);
+      this.guard = new FormGuard(this.dom, this.options);
       this.transport = createTransport(this.options);
       this.dataClient = new DataClient(this.options, this.transport, hooks.type);
       this.submitter = new Submitter(this.options, this.transport, this.outcome);
     }
     init(options) {
+      if (this.disposed) {
+        return this;
+      }
       if (options) {
         Object.assign(this.options, resolveOptions(this.hooks.defaultOptions, options));
         this.transport = createTransport(this.options);
         this.dataClient = new DataClient(this.options, this.transport, this.hooks.type);
         this.submitter = new Submitter(this.options, this.transport, this.outcome);
       }
-      this.dom.setRoot(this.behaviour.buildModal(this.options));
-      this.modal.mount();
-      this.theme.apply(this.options.theme);
-      this.modal.setType(this.hooks.type);
-      this.behaviour.attachInteraction();
-      this.bindTools();
+      this.dom.setRoot(this.adapter.buildModal(this.options));
+      this.dialog.mount();
+      this.dialog.applyTheme(this.options.theme);
+      this.dialog.setType(this.hooks.type);
+      this.adapter.attach();
       this.trigger.bind(() => this.show());
       this.bindFormError();
-      this.hiddenInput.mount();
+      this.guard.mount();
       return this;
     }
-    /** 类型特有工具按钮绑定（滑动包还需绑定关闭按钮）。 */
-    bindTools() {
-    }
-    /** 绑定到弹窗内按钮，避免重复绑定。 */
-    bindButton(selector, action, attr = "xqCaptchaBound") {
-      const node = this.dom.query(selector);
-      if (!node || node.dataset[attr] === "1") {
+    show() {
+      if (this.disposed) {
         return;
       }
-      node.dataset[attr] = "1";
-      node.addEventListener("click", action);
-    }
-    show() {
       this.clearTimers();
       this.state.beginRound();
-      this.behaviour.resetForShow();
-      this.hiddenInput.block();
+      this.tokens.revoke();
+      this.adapter.reset();
+      this.guard.block();
       this.trigger.showPlaceholder();
-      this.message.hideOk();
-      this.modal.open();
+      this.dialog.hideOk();
+      this.dialog.open();
       this.refresh();
       this.callbacks.emit("show");
     }
     hide() {
-      this.behaviour.suspendInteraction();
-      this.modal.close();
+      if (this.disposed) {
+        return;
+      }
+      this.adapter.suspend();
+      this.rounds.idle();
+      this.dialog.close();
       this.callbacks.emit("hide");
     }
     refresh() {
+      if (this.disposed) {
+        return;
+      }
       this.clearFailTimer();
       this.state.beginRefresh();
-      this.behaviour.prepareRefresh();
-      const seq = ++this.refreshSeq;
-      this.dataClient.load().then((data) => {
-        if (seq !== this.refreshSeq) {
+      this.adapter.prepareRefresh();
+      const round = this.rounds.begin();
+      this.dataClient.load(round.signal).then((data) => {
+        if (this.invalid(round)) {
           return;
         }
-        this.state.challengeId = data.challenge_id ?? null;
-        return this.behaviour.applyData(data);
+        this.rounds.ready(round, data.challenge_id ?? null);
+        return this.adapter.render(data);
       }).catch((error) => {
-        if (seq !== this.refreshSeq) {
+        if (this.invalid(round) || isAbortError(error)) {
           return;
         }
         console.error(`${this.hooks.logPrefix}: \u83B7\u53D6\u9A8C\u8BC1\u7801\u5931\u8D25`, error);
-        this.behaviour.onDataError?.();
+        this.rounds.fail(round);
+        this.adapter.onDataError();
         const reason = error instanceof Error ? error.message : this.options.failText;
-        this.message.show(reason, false);
-        this.state.busy = false;
-        this.state.passed = false;
-        this.state.token = null;
-        this.state.challengeId = null;
-        this.hiddenInput.block();
+        this.dialog.show(reason, false);
+        this.tokens.revoke();
+        this.guard.block();
         this.callbacks.emit("fail", reason);
       });
     }
     reset() {
+      if (this.disposed) {
+        return this;
+      }
       this.hide();
       this.clearTimers();
       this.state.beginRound();
-      this.hiddenInput.block();
+      this.tokens.revoke();
+      this.guard.block();
       this.trigger.showPlaceholder();
       this.refresh();
       this.callbacks.emit("reset");
       return this;
     }
     result() {
-      return this.state.passed;
+      return this.tokens.passed;
     }
     getToken() {
-      return this.state.token;
+      return this.tokens.token;
     }
     getCaptchaType() {
       return this.state.type;
     }
     setTheme(theme) {
+      if (this.disposed) {
+        return this;
+      }
       this.options.theme = theme || "auto";
-      this.theme.apply(this.options.theme);
+      this.dialog.applyTheme(this.options.theme);
       return this;
     }
     onSuccess(fn) {
@@ -2228,33 +2852,59 @@
       return this;
     }
     dispose() {
+      if (this.disposed) {
+        return;
+      }
+      this.disposed = true;
       this.clearTimers();
-      this.behaviour.detachInteraction();
+      this.rounds.dispose();
+      this.adapter.detach();
+      this.adapter.destroy();
       this.trigger.detach();
-      this.message.dispose();
-      this.theme.dispose();
-      this.modal.dispose();
-      this.hiddenInput.dispose();
+      this.dialog.dispose();
+      this.guard.dispose();
       if (this.formErrorHandler) {
         document.removeEventListener(FORM_ERROR_EVENT, this.formErrorHandler);
         this.formErrorHandler = null;
       }
+      this.callbacks.clear();
     }
-    submit(data) {
-      this.submitter.submit(buildCheckPayload(data, this.state.challengeId));
+    /** 是否已经不再接受这一轮的结果（dispose 或已被更新的轮次取代）。 */
+    invalid(round) {
+      return this.disposed || !this.rounds.isCurrent(round);
+    }
+    /**
+     * 适配器在作答完成时调用：取答案、挂本轮 challenge_id、进入 submitting 并提交。
+     * 状态机拒绝重复提交，因此交互层连点不会打出两次请求。
+     */
+    commit() {
+      if (this.disposed) {
+        return;
+      }
+      const round = this.rounds.active;
+      if (!round) {
+        return;
+      }
+      const answer = this.adapter.collectAnswer();
+      if (!answer || !this.rounds.submitting(round)) {
+        return;
+      }
+      this.submitter.submit(buildCheckPayload(answer, round.challengeId), round);
     }
     emitRefresh() {
+      if (this.disposed) {
+        return;
+      }
       this.callbacks.emit("refresh", this.hooks.type, false);
     }
-    handleSuccess(result) {
-      this.state.busy = false;
-      this.state.passed = true;
-      if (result.token) {
-        this.state.token = result.token;
+    handleSuccess(result, round) {
+      if (this.invalid(round) || !this.rounds.settle(round, true)) {
+        return;
       }
+      this.tokens.grant(result.token);
       this.trigger.showSuccess();
-      this.message.show(this.options.successText, true);
-      this.hiddenInput.sync(this.getToken());
+      this.dialog.show(this.options.successText, true);
+      this.guard.sync(this.getToken());
       this.clearSuccessTimer();
       this.successHideTimer = window.setTimeout(() => {
         this.successHideTimer = null;
@@ -2262,22 +2912,24 @@
       }, SUCCESS_HIDE_MS);
       this.callbacks.emit("success", this.getToken());
     }
-    handleFail(message) {
-      this.state.busy = false;
-      this.state.passed = false;
-      this.state.token = null;
-      this.state.challengeId = null;
-      this.hiddenInput.block();
-      this.behaviour.markFailures();
-      this.modal.shake();
-      this.message.show(message, false);
+    handleFail(message, round) {
+      if (this.invalid(round) || !this.rounds.settle(round, false)) {
+        return;
+      }
+      this.tokens.revoke();
+      this.guard.block();
+      this.adapter.markFailures();
+      this.dialog.shake();
+      this.dialog.show(message, false);
       this.trigger.showFail();
       this.callbacks.emit("fail", message);
       this.clearFailTimer();
       this.failRefreshTimer = window.setTimeout(() => {
         this.failRefreshTimer = null;
-        this.behaviour.beforeFailRefresh();
-        this.state.busy = false;
+        if (this.disposed) {
+          return;
+        }
+        this.adapter.beforeRefresh();
         this.refresh();
       }, FAIL_REFRESH_MS);
     }
@@ -2286,8 +2938,7 @@
         return;
       }
       this.formErrorHandler = (event) => {
-        const form = event.target;
-        if (!(form instanceof Element) || !form.querySelector(this.options.handleDom)) {
+        if (!this.guard.owns(event.target)) {
           return;
         }
         try {
@@ -2321,6 +2972,7 @@
     ...BASE_OPTIONS,
     slideText: "\u62D6\u52A8\u5DE6\u8FB9\u6ED1\u5757\u5B8C\u6210\u4E0A\u65B9\u62FC\u56FE"
   };
+  var DEFAULT_MARK_WIDTH = 50;
   function resolveOptions2(overrides = {}) {
     return resolveOptions(DEFAULT_OPTIONS, overrides);
   }
@@ -2356,87 +3008,6 @@
   };
   var BOUND_ATTR = "xqCaptchaBound";
 
-  // src/captcha/render/canvas.ts
-  function context2d(canvas, willReadFrequently = false) {
-    return canvas.getContext("2d", { willReadFrequently });
-  }
-  var CanvasPair = class {
-    constructor(dom, state) {
-      this.dom = dom;
-      this.state = state;
-    }
-    dom;
-    state;
-    get bg() {
-      return this.dom.query(SEL.bgCanvas);
-    }
-    get mark() {
-      return this.dom.query(SEL.markCanvas);
-    }
-    /** 画布像素尺寸随后端下发的 bg_width / bg_height 走，坐标换算才不失真。 */
-    resize(width, height) {
-      for (const canvas of [this.bg, this.mark]) {
-        if (canvas) {
-          canvas.width = width;
-          canvas.height = height;
-        }
-      }
-    }
-    clear() {
-      for (const canvas of [this.bg, this.mark]) {
-        const ctx = canvas && context2d(canvas);
-        if (canvas && ctx) {
-          ctx.clearRect(0, 0, canvas.width, canvas.height);
-        }
-      }
-    }
-    clearMark() {
-      const canvas = this.mark;
-      const ctx = canvas && context2d(canvas);
-      if (canvas && ctx) {
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
-      }
-    }
-    setVisible(visible) {
-      for (const canvas of [this.bg, this.mark]) {
-        if (canvas) {
-          canvas.style.display = visible ? "block" : "none";
-        }
-      }
-    }
-    /** 必须在画布可见后测量：display:none 时 getBoundingClientRect() 恒为 0。 */
-    measure() {
-      const canvas = this.bg;
-      if (!canvas || canvas.width <= 0) {
-        return;
-      }
-      const wrap = this.dom.query(SEL.canvasWrap);
-      const width = canvas.getBoundingClientRect().width || wrap?.clientWidth || canvas.width;
-      this.state.scale = width / canvas.width;
-      this.state.invScale = canvas.width / width;
-    }
-    /** 滑动图画布里只画合成图第 0 段（带缺口背景），点击图整张即背景。 */
-    drawBackground(image) {
-      const canvas = this.bg;
-      const ctx = canvas && context2d(canvas);
-      if (!canvas || !ctx) {
-        return;
-      }
-      const { imgWidth, imgHeight } = this.state;
-      ctx.drawImage(image, 0, 0, imgWidth, imgHeight, 0, 0, imgWidth, imgHeight);
-    }
-  };
-
-  // src/captcha/render/image-loader.ts
-  function loadImage(src) {
-    return new Promise((resolve, reject) => {
-      const image = new Image();
-      image.onload = () => resolve(image);
-      image.onerror = () => reject(new Error("\u9A8C\u8BC1\u7801\u56FE\u7247\u52A0\u8F7D\u5931\u8D25"));
-      image.src = src;
-    });
-  }
-
   // src/captcha/render/slide-layer.ts
   var LUMA_RED = 77;
   var LUMA_GREEN = 150;
@@ -2446,12 +3017,14 @@
   var ALPHA_BASE = 5;
   var ALPHA_RAMP = 15;
   var SlideLayer = class {
-    constructor(canvas, state) {
+    constructor(canvas, state, geo) {
       this.canvas = canvas;
       this.state = state;
+      this.geo = geo;
     }
     canvas;
     state;
+    geo;
     image = null;
     prepared = null;
     reset() {
@@ -2461,22 +3034,17 @@
     setImage(image) {
       this.image = image;
       this.prepared = null;
-      if (this.state.type === "slide") {
-        this.prepare(image);
-      }
+      this.prepare(image);
     }
     draw() {
-      if (this.state.type !== "slide") {
-        return;
-      }
-      const canvas = this.canvas.mark;
+      const canvas = this.canvas.at(1);
       const ctx = canvas && context2d(canvas, true);
       if (!canvas || !ctx) {
         return;
       }
       ctx.clearRect(0, 0, canvas.width, canvas.height);
-      const drawOffset = this.state.markOffset * this.state.invScale;
-      const drawWidth = Math.min(this.state.markWidth, canvas.width - drawOffset);
+      const drawOffset = this.geo.markOffset * this.state.invScale;
+      const drawWidth = Math.min(this.geo.markWidth, canvas.width - drawOffset);
       if (drawWidth <= 0) {
         return;
       }
@@ -2488,7 +3056,7 @@
       }
     }
     prepare(image) {
-      const width = this.state.markWidth;
+      const width = this.geo.markWidth;
       const height = this.state.imgHeight;
       const layer = document.createElement("canvas");
       layer.width = width;
@@ -2549,6 +3117,49 @@
     }
     return Number.isFinite(lowest) ? lowest : 0;
   }
+
+  // src/captcha/slide/geometry.ts
+  var SlideGeometry = class {
+    markWidth = DEFAULT_MARK_WIDTH;
+    markTopY = 0;
+    markOffset = 0;
+    maxOffset = 0;
+    moving = false;
+    rafId = null;
+    /** 本轮出图数据落一次几何。 */
+    applyData(data) {
+      this.markWidth = data.mark_width || DEFAULT_MARK_WIDTH;
+      this.markTopY = typeof data.pos_y === "number" ? data.pos_y : 0;
+    }
+    /**
+     * 滑块最大位移在显示像素空间：缺口最右 = (图片宽度 - 滑块宽度) × 显示缩放。
+     * 不设置会让 move() 把位移钳制到 0，滑块拖不动；
+     * 弹窗真正显示后宽度会变，必须跟着重算，否则右侧缺口拖不到。
+     */
+    updateMaxOffset(imgWidth, scale) {
+      this.maxOffset = Math.max(0, Math.round((imgWidth - this.markWidth) * scale));
+    }
+    /** 新一轮：位移归零，尺寸与缺口位置等下一轮出图数据覆盖。 */
+    reset() {
+      this.markOffset = 0;
+      this.moving = false;
+      this.cancelFrame();
+    }
+    /** 合并同一帧内的多次位移，只画一次。 */
+    frame(draw) {
+      this.cancelFrame();
+      this.rafId = requestAnimationFrame(() => {
+        this.rafId = null;
+        draw();
+      });
+    }
+    cancelFrame() {
+      if (this.rafId !== null) {
+        cancelAnimationFrame(this.rafId);
+        this.rafId = null;
+      }
+    }
+  };
 
   // src/captcha/slide/drag-handler.ts
   var DragHandler = class {
@@ -2639,32 +3250,34 @@
     End: "end"
   };
   var KeyboardHandler = class {
-    constructor(target, state, callbacks) {
+    constructor(target, geo, canAct, callbacks) {
       this.target = target;
-      this.state = state;
+      this.geo = geo;
+      this.canAct = canAct;
       this.callbacks = callbacks;
     }
     target;
-    state;
+    geo;
+    canAct;
     callbacks;
     keyUp = null;
     onKeyDown = (event) => {
-      if (!this.enabled()) {
+      if (!this.canAct()) {
         return;
       }
       const step = event.shiftKey ? STEP_SHIFT : STEP;
       const direction = DIRECTIONS[event.key];
       let next = null;
       if (direction !== void 0) {
-        next = this.state.markOffset + direction * step;
+        next = this.geo.markOffset + direction * step;
       } else if (Object.prototype.hasOwnProperty.call(JUMP_KEYS, event.key)) {
-        next = JUMP_KEYS[event.key] === "start" ? 0 : this.state.maxOffset;
+        next = JUMP_KEYS[event.key] === "start" ? 0 : this.geo.maxOffset;
       }
       if (next === null) {
         return;
       }
       event.preventDefault();
-      this.callbacks.onOffset(Math.max(0, Math.min(next, this.state.maxOffset)));
+      this.callbacks.onOffset(Math.max(0, Math.min(next, this.geo.maxOffset)));
       this.listenKeyUp();
     };
     attach() {
@@ -2685,7 +3298,7 @@
       }
       const handler = () => {
         this.clearKeyUp();
-        if (this.enabled()) {
+        if (this.canAct()) {
           this.callbacks.onCommit();
         }
       };
@@ -2698,51 +3311,21 @@
         this.keyUp = null;
       }
     }
-    enabled() {
-      return this.state.type === "slide" && this.state.imgLoaded && !this.state.busy;
-    }
-  };
-
-  // src/captcha/slide/track-recorder.ts
-  var TrackRecorder = class {
-    points = [];
-    start = 0;
-    get samples() {
-      return this.points;
-    }
-    get started() {
-      return this.start > 0;
-    }
-    begin() {
-      this.points = [];
-      this.start = Date.now();
-    }
-    record(x, y) {
-      this.points.push({
-        x: Math.round(x),
-        y: Math.round(y),
-        t: Date.now() - this.start
-      });
-    }
-    reset() {
-      this.points = [];
-      this.start = 0;
-    }
   };
 
   // src/captcha/slide/slider.ts
   var Slider = class {
-    constructor(dom, state, layer, onCommit) {
-      this.dom = dom;
-      this.state = state;
+    constructor(ctx, geo, layer, onCommit) {
+      this.ctx = ctx;
+      this.geo = geo;
       this.layer = layer;
       this.onCommit = onCommit;
     }
-    dom;
-    state;
+    ctx;
+    geo;
     layer;
     onCommit;
-    recorder = new TrackRecorder();
+    recorder = new PointRecorder();
     drag = null;
     keyboard = null;
     startClientX = 0;
@@ -2750,19 +3333,23 @@
     get track() {
       return this.recorder.samples;
     }
+    get state() {
+      return this.ctx.state;
+    }
     attach() {
       const block = this.block;
       if (!block) {
         return;
       }
       this.detach();
-      this.drag = new DragHandler(block, () => this.enabled(), {
+      const enabled = () => this.enabled();
+      this.drag = new DragHandler(block, enabled, {
         onStart: (x, y) => this.start(x, y),
         onMove: (x, y) => this.move(x, y),
         onEnd: () => this.submit(),
         onCancel: () => this.abort()
       });
-      this.keyboard = new KeyboardHandler(block, this.state, {
+      this.keyboard = new KeyboardHandler(block, this.geo, enabled, {
         onOffset: (offset) => this.keyMove(offset),
         onCommit: () => this.submit()
       });
@@ -2778,199 +3365,94 @@
     /** 新一轮验证码：滑块归零、轨迹清空。 */
     reset() {
       this.recorder.reset();
-      this.state.markOffset = 0;
+      this.geo.reset();
       this.paint();
     }
     /** 弹窗隐藏 / 重置：中止进行中的拖动与待触发的键盘提交，保留事件绑定。 */
     suspend() {
       this.drag?.cancel();
       this.keyboard?.cancelCommit();
-      this.state.cancelFrame();
-      this.state.moving = false;
+      this.geo.cancelFrame();
+      this.geo.moving = false;
       this.block?.classList.remove(CLS.dragging);
     }
     start(clientX, clientY) {
       this.startClientX = clientX;
       this.startClientY = clientY;
-      this.state.busy = true;
-      this.state.moving = true;
+      this.geo.moving = true;
       this.recorder.begin();
       this.block?.classList.add(CLS.dragging);
     }
     move(clientX, clientY) {
-      const offset = Math.max(0, Math.min(clientX - this.startClientX, this.state.maxOffset));
-      const inverse = this.state.scale > 0 ? 1 / this.state.scale : 1;
-      this.recorder.record(
-        offset * inverse,
-        this.state.markTopY + (clientY - this.startClientY) * inverse
-      );
-      if (offset === this.state.markOffset) {
+      const offset = Math.max(0, Math.min(clientX - this.startClientX, this.geo.maxOffset));
+      const { invScale } = this.state;
+      this.recorder.record(offset * invScale, this.geo.markTopY + (clientY - this.startClientY) * invScale);
+      if (offset === this.geo.markOffset) {
         return;
       }
-      this.state.markOffset = offset;
-      this.state.cancelFrame();
-      this.state.rafId = requestAnimationFrame(() => {
-        this.paint();
-        this.state.rafId = null;
-      });
+      this.geo.markOffset = offset;
+      this.geo.frame(() => this.paint());
     }
     keyMove(offset) {
-      if (!this.recorder.started) {
-        this.recorder.begin();
-      }
-      this.recorder.record(offset * this.state.invScale, this.state.markTopY);
-      this.state.markOffset = offset;
+      this.recorder.record(offset * this.state.invScale, this.geo.markTopY);
+      this.geo.markOffset = offset;
       this.paint();
     }
     submit() {
-      this.state.cancelFrame();
-      this.state.moving = false;
-      this.state.busy = true;
+      this.geo.cancelFrame();
+      this.geo.moving = false;
       this.block?.classList.remove(CLS.dragging);
       this.paint();
-      this.onCommit(Math.round(this.state.markOffset * this.state.invScale), this.recorder.samples);
+      this.onCommit(Math.round(this.geo.markOffset * this.state.invScale), this.recorder.samples);
     }
     /** 手势被系统打断：不提交，回到可再次拖动的状态。 */
     abort() {
-      this.state.cancelFrame();
-      this.state.moving = false;
-      this.state.busy = false;
+      this.recorder.reset();
+      this.geo.reset();
       this.block?.classList.remove(CLS.dragging);
-      this.reset();
+      this.paint();
     }
     paint() {
       const block = this.block;
-      const offset = this.state.markOffset;
-      const max = this.state.maxOffset;
+      const offset = this.geo.markOffset;
+      const max = this.geo.maxOffset;
       const percent = max > 0 ? Math.round(offset / max * 100) : 0;
       if (block) {
         block.style.transform = `translateX(${offset}px)`;
         block.setAttribute("aria-valuenow", String(percent));
       }
-      const bar = this.dom.query(SEL.progressBar);
+      const bar = this.ctx.dom.query(SEL.progressBar);
       if (bar) {
         bar.style.width = `${percent}%`;
         bar.setAttribute("aria-valuenow", String(percent));
       }
       this.layer.draw();
     }
+    /** 输入闸门问内核（图片就绪且本轮 ready），这里只追加「手势未进行中」：拖动时键盘不得插队。 */
     enabled() {
-      return this.state.type === "slide" && this.state.imgLoaded && !this.state.busy;
+      return this.ctx.acceptsInput() && !this.geo.moving;
     }
     get block() {
-      return this.dom.query(SEL.slideBlock);
-    }
-  };
-
-  // src/captcha/ui/hint.ts
-  var Hint = class {
-    constructor(dom, options) {
-      this.dom = dom;
-      this.options = options;
-    }
-    dom;
-    options;
-    forSlide() {
-      const node = this.dom.query(SEL.slideText);
-      if (!node) {
-        return;
-      }
-      node.textContent = this.options.slideText;
-      node.removeAttribute("style");
-      node.classList.remove("d-none");
-    }
-  };
-
-  // src/captcha/ui/loading.ts
-  var Loading = class {
-    constructor(dom) {
-      this.dom = dom;
-    }
-    dom;
-    show() {
-      const node = this.element;
-      if (!node) {
-        return;
-      }
-      const spinner = document.createElement("div");
-      spinner.className = "spinner-border text-primary";
-      spinner.setAttribute("role", "status");
-      const label = document.createElement("span");
-      label.className = "visually-hidden";
-      label.textContent = "\u52A0\u8F7D\u4E2D";
-      spinner.append(label);
-      const caption = document.createElement("span");
-      caption.textContent = "\u52A0\u8F7D\u4E2D...";
-      node.replaceChildren(spinner, caption);
-      node.classList.remove(CLS.loadingError);
-      node.classList.remove(CLS.hidden);
-    }
-    hide() {
-      const node = this.element;
-      if (!node) {
-        return;
-      }
-      node.replaceChildren();
-      node.classList.remove(CLS.loadingError);
-      node.classList.add(CLS.hidden);
-    }
-    fail() {
-      const node = this.element;
-      if (!node) {
-        return;
-      }
-      const text2 = document.createElement("div");
-      text2.className = "text-danger small fw-semibold text-center";
-      text2.append("\u52A0\u8F7D\u5931\u8D25", document.createElement("br"), "\u8BF7\u5237\u65B0\u91CD\u8BD5");
-      node.replaceChildren(text2);
-      node.classList.add(CLS.loadingError);
-      node.classList.remove(CLS.hidden);
-    }
-    get element() {
-      return this.dom.query(SEL.loading);
+      return this.ctx.dom.query(SEL.slideBlock);
     }
   };
 
   // src/captcha/ui/template.ts
-  function el(tag, className = "", attrs = {}) {
-    const node = document.createElement(tag);
-    if (className) {
-      node.className = className;
+  var LOADING_SPEC = {
+    selector: SEL.loading,
+    spinnerClass: "spinner-border text-primary",
+    srLabel: "\u52A0\u8F7D\u4E2D",
+    caption: "\u52A0\u8F7D\u4E2D...",
+    errorClass: CLS.loadingError,
+    hiddenClass: CLS.hidden,
+    renderError(node) {
+      const text2 = document.createElement("div");
+      text2.className = "text-danger small fw-semibold text-center";
+      text2.append("\u52A0\u8F7D\u5931\u8D25", document.createElement("br"), "\u8BF7\u5237\u65B0\u91CD\u8BD5");
+      node.replaceChildren(text2);
     }
-    for (const [name, value] of Object.entries(attrs)) {
-      node.setAttribute(name, value);
-    }
-    return node;
-  }
-  function buildModal(options) {
-    const existing = document.querySelector(SEL.modal);
-    if (existing) {
-      return existing;
-    }
-    const modal = el("div", "modal fade xq-captcha-modal", {
-      id: "xq-slide-captcha-modal",
-      "data-xq-captcha-kind": "slide",
-      role: "dialog",
-      "aria-modal": "true",
-      "aria-label": "\u4EBA\u673A\u9A8C\u8BC1",
-      "aria-hidden": "true",
-      tabindex: "-1"
-    });
-    const dialog = el("div", "modal-dialog modal-dialog-centered xq-captcha-dialog");
-    const content = el("div", "modal-content xq-captcha-content");
-    const header = el("div", "modal-header");
-    const title = el("h5", "modal-title h6");
-    title.textContent = "\u5B89\u5168\u9A8C\u8BC1";
-    header.append(title);
-    if (options.showClose) {
-      const close = el("button", "btn-close xq-captcha-close", {
-        type: "button",
-        "aria-label": "\u5173\u95ED"
-      });
-      header.append(close);
-    }
-    content.append(header);
-    const body = el("div", "modal-body");
+  };
+  function buildCanvasWrap() {
     const wrap = el("div", `${SEL.canvasWrap.slice(1)} position-relative w-100 overflow-hidden rounded border`);
     const loading = el(
       "div",
@@ -2979,31 +3461,20 @@
     wrap.append(loading);
     wrap.append(
       el("canvas", `${SEL.bgCanvas.slice(1)} position-relative z-1 d-block w-100 h-auto border-0`, {
-        width: "240",
-        height: "150",
+        width: String(DEFAULT_BG.width),
+        height: String(DEFAULT_BG.height),
         "aria-label": "\u9A8C\u8BC1\u7801\u56FE\u7247"
       })
     );
     wrap.append(
       el("canvas", `${SEL.markCanvas.slice(1)} position-absolute top-0 start-0 w-100 h-100 z-2 pe-none`, {
-        width: "240",
-        height: "150"
+        width: String(DEFAULT_BG.width),
+        height: String(DEFAULT_BG.height)
       })
     );
-    body.append(wrap);
-    const error = el(
-      "div",
-      "alert alert-danger fade xq-captcha-alert-error small text-center mt-2 mb-0",
-      { role: "alert" }
-    );
-    error.hidden = true;
-    const success = el(
-      "div",
-      "alert alert-success fade xq-captcha-alert-success small text-center mt-2 mb-0",
-      { role: "status" }
-    );
-    success.hidden = true;
-    body.append(error, success);
+    return wrap;
+  }
+  function buildSlideArea(options) {
     const slide = el("div", `${SEL.slideArea.slice(1)} position-relative w-100 overflow-hidden rounded-pill border`);
     const block = el(
       "button",
@@ -3029,30 +3500,38 @@
     });
     progress.append(bar);
     slide.append(block, hint, progress);
-    body.append(slide);
-    content.append(body);
-    const footer = el("div", "modal-footer");
-    const copyright = el("a", `${SEL.copyright.slice(1)} link-secondary small`, {
-      href: options.copyright.url,
-      target: "_blank",
-      rel: "noopener noreferrer",
-      title: options.copyright.title
-    });
-    copyright.textContent = options.copyright.text;
-    footer.append(copyright);
-    if (options.showRefresh) {
-      const refresh = el("button", `btn btn-outline-secondary btn-sm ${SEL.refresh.slice(1)}`, {
-        type: "button",
-        "aria-label": "\u5237\u65B0\u9A8C\u8BC1\u7801"
-      });
-      refresh.textContent = "\u5237\u65B0";
-      footer.append(refresh);
-    }
-    content.append(footer);
-    dialog.append(content);
-    modal.append(dialog);
-    document.body.append(modal);
-    return modal;
+    return slide;
+  }
+  function shellSpec(options) {
+    return {
+      id: SEL.modal.slice(1),
+      kind: "slide",
+      rootClass: "xq-captcha-modal",
+      rootAttrs: {
+        role: "dialog",
+        "aria-modal": "true",
+        "aria-label": "\u4EBA\u673A\u9A8C\u8BC1",
+        "aria-hidden": "true",
+        tabindex: "-1"
+      },
+      dialogClass: SEL.dialog.slice(1),
+      contentClass: SEL.content.slice(1),
+      title: "\u5B89\u5168\u9A8C\u8BC1",
+      close: { mode: "manual", class: SEL.close.slice(1) },
+      body: { top: [buildCanvasWrap()], bottom: [buildSlideArea(options)] },
+      messages: {
+        error: `alert alert-danger fade ${SEL.msgError.slice(1)} small text-center mt-2 mb-0`,
+        ok: `alert alert-success fade ${SEL.msgOk.slice(1)} small text-center mt-2 mb-0`
+      },
+      copyrightClass: `${SEL.copyright.slice(1)} link-secondary small`,
+      refresh: {
+        class: `btn btn-outline-secondary btn-sm ${SEL.refresh.slice(1)}`,
+        text: "\u5237\u65B0"
+      }
+    };
+  }
+  function buildModal(options) {
+    return buildModalShell(options, shellSpec(options));
   }
 
   // src/captcha/slide-captcha.ts
@@ -3060,99 +3539,94 @@
     logPrefix: "xq-slide-captcha",
     type: "slide",
     defaultOptions: resolveOptions2({}),
-    modalSelector: SEL.modal,
-    contentSelector: SEL.content,
-    shakeClass: "xq-captcha-shake",
-    messageSelectors: { msgOk: SEL.msgOk, msgError: SEL.msgError },
-    triggerClasses: { ripple: "xq-captcha-ripple", verified: "xq-captcha-verified" },
-    triggerSelector: SEL.trigger
+    shell: {
+      modal: SEL.modal,
+      content: SEL.content,
+      shakeClass: CLS.shake,
+      messages: { msgOk: SEL.msgOk, msgError: SEL.msgError },
+      refresh: SEL.refresh,
+      hint: SEL.slideText,
+      // 关闭按钮由本包自绘，遮罩 / ESC 关闭不算「用户关闭」（与历史行为一致）。
+      close: SEL.close,
+      closeHook: false,
+      boundAttr: BOUND_ATTR
+    },
+    loading: LOADING_SPEC,
+    // 通过态用本包自有的实心样式，不再依赖 Bootstrap 的 btn-success。
+    trigger: {
+      selector: SEL.trigger,
+      classes: { ripple: CLS.ripple, success: CLS.verified }
+    }
   };
-  var SlideBehaviour = class extends CaptchaBehaviour {
-    canvas;
+  var SlideAdapter = class extends CanvasAdapter {
+    geo;
     layer;
     slider;
-    hint;
-    loading;
-    onContextReady() {
-      this.canvas = new CanvasPair(this.ctx.dom, this.ctx.state);
-      this.layer = new SlideLayer(this.canvas, this.ctx.state);
-      this.hint = new Hint(this.ctx.dom, this.ctx.options);
-      this.loading = new Loading(this.ctx.dom);
-      this.slider = new Slider(this.ctx.dom, this.ctx.state, this.layer, (offset, track) => {
-        this.ctx.submit({
-          offset,
-          track
-        });
+    offset = 0;
+    samples = [];
+    bindContext(ctx) {
+      super.bindContext(ctx);
+      this.canvas = new CanvasSurface(ctx.dom, ctx.state, {
+        selectors: [SEL.bgCanvas, SEL.markCanvas],
+        hide: "display",
+        fallbackWidth: () => ctx.dom.query(SEL.canvasWrap)?.clientWidth ?? 0
+      });
+      this.geo = new SlideGeometry();
+      this.layer = new SlideLayer(this.canvas, ctx.state, this.geo);
+      this.slider = new Slider(ctx, this.geo, this.layer, (offset, track) => {
+        this.offset = offset;
+        this.samples = track;
+        ctx.commit();
       });
     }
-    buildModal(options) {
-      return buildModal(options);
+    buildModal() {
+      return buildModal(this.ctx.options);
     }
-    attachInteraction() {
+    attach() {
+      super.attach();
       this.slider.attach();
     }
-    detachInteraction() {
+    detach() {
+      super.detach();
       this.slider.detach();
     }
-    resetForShow() {
+    suspend() {
+      this.slider.suspend();
+    }
+    reset() {
       this.slider.suspend();
       this.slider.reset();
     }
-    suspendInteraction() {
-      this.slider.suspend();
-    }
+    /** 换图前连滑块图层一起清掉，覆盖默认的 reset()，故不调 super。 */
     prepareRefresh() {
       this.slider.reset();
       this.layer.reset();
-      this.canvas.setVisible(false);
-      this.canvas.clear();
-      this.loading.show();
+      this.clearCanvas();
     }
-    async applyData(data) {
-      this.ctx.state.imgWidth = data.bg_width || 240;
-      this.ctx.state.imgHeight = data.bg_height || 150;
-      this.ctx.state.markWidth = data.mark_width || 50;
-      this.ctx.state.markTopY = typeof data.pos_y === "number" ? data.pos_y : 0;
-      this.hint.forSlide();
-      this.canvas.resize(this.ctx.state.imgWidth, this.ctx.state.imgHeight);
-      this.ctx.emitRefresh();
-      try {
-        const image = await loadImage(data.image_base64);
-        this.canvas.setVisible(true);
-        this.canvas.measure();
-        this.updateMaxOffset();
-        this.canvas.drawBackground(image);
-        this.canvas.clearMark();
-        this.layer.setImage(image);
-        this.ctx.state.imgLoaded = true;
-        this.loading.hide();
-        this.slider.reset();
-      } catch (error) {
-        console.error("xq-slide-captcha: \u9A8C\u8BC1\u7801\u56FE\u7247\u52A0\u8F7D\u5931\u8D25", error);
-        this.loading.fail();
+    async render(data) {
+      this.geo.applyData(data);
+      this.ctx.setHint(data.hint ?? this.ctx.options.slideText);
+      const image = await this.paintBackground(data);
+      if (!image) {
+        return;
       }
+      this.geo.updateMaxOffset(this.ctx.state.imgWidth, this.ctx.state.scale);
+      this.canvas.clearAt(1);
+      this.layer.setImage(image);
+      this.markReady();
+      this.slider.reset();
     }
-    /**
-     * 滑块最大位移在显示像素空间：缺口最右 = (图片宽度 - 滑块宽度) × 显示缩放。
-     * 不设置会让 slider.move() 把位移钳制到 0，滑块拖不动；
-     * 弹窗真正显示后宽度会变，必须跟着重算，否则右侧缺口拖不到。
-     */
-    updateMaxOffset() {
-      this.ctx.state.maxOffset = Math.max(
-        0,
-        Math.round((this.ctx.state.imgWidth - this.ctx.state.markWidth) * this.ctx.state.scale)
-      );
+    collectAnswer() {
+      return { offset: this.offset, track: this.samples };
     }
-    onDataError() {
-      this.loading.fail();
-    }
-    markFailures() {
-    }
-    beforeFailRefresh() {
-    }
-    onModalShown() {
+    /** 弹窗真正显示后画布宽度才确定，偏移折算必须重算。 */
+    onShown() {
       this.canvas.measure();
-      this.updateMaxOffset();
+      this.repaint();
+    }
+    /** 背景按新尺寸重画后，位移折算与滑块图层都要跟着重来。 */
+    repaint() {
+      this.geo.updateMaxOffset(this.ctx.state.imgWidth, this.ctx.state.scale);
       this.layer.draw();
     }
     get track() {
@@ -3160,24 +3634,12 @@
     }
   };
   var SlideCaptcha = class extends BaseCaptcha {
-    slideBehaviour;
     constructor(options = {}) {
-      const behaviour = new SlideBehaviour();
-      super(behaviour, HOOKS, options);
-      this.slideBehaviour = behaviour;
+      super(new SlideAdapter(), HOOKS, options);
     }
-    init(options) {
-      return super.init(options);
-    }
+    /** 本轮拖动 / 键盘采到的轨迹（图片像素系），供宿主演示与自测查看。 */
     getSlideTrack() {
-      return this.slideBehaviour.track;
-    }
-    bindTools() {
-      this.bindButton(SEL.close, () => {
-        this.callbacks.emit("close");
-        this.hide();
-      }, BOUND_ATTR);
-      this.bindButton(SEL.refresh, () => this.refresh(), BOUND_ATTR);
+      return this.adapter.track;
     }
   };
 
@@ -3282,7 +3744,7 @@ bootstrap/js/dist/modal.js:
 xq-captcha-core/dist/logic.mjs:
 xq-captcha-core/dist/index.mjs:
   (*!
-   * xq-captcha-core v1.1.2 (https://xqkeji.cn/)
+   * xq-captcha-core v2.1.1 (https://xqkeji.cn/)
    * Author xqkeji.cn
    * LICENSE AGPL-3.0-only
    * Copyright 2026 xqkeji.cn
