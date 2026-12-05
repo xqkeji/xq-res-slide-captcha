@@ -1,5 +1,5 @@
 /*!
- * xq-slide-captcha v2.1.2 (https://xqkeji.cn/demo/xq-slide-captcha)
+ * xq-slide-captcha v2.1.3 (https://xqkeji.cn/demo/xq-slide-captcha)
  * Author xqkeji.cn
  * LICENSE AGPL-3.0-only
  * Copyright 2026 xqkeji.cn
@@ -108,17 +108,17 @@
   font-size: 0.8125rem;
 }
 
-.xq-captcha-alert-error,
-.xq-captcha-alert-success {
+.xq-captcha-message {
   position: absolute;
-  right: 0.75rem;
-  bottom: calc(42px + 1.25rem);
-  left: 0.75rem;
+  right: 0;
+  bottom: 0;
+  left: 0;
   z-index: 6;
   margin: 0;
   padding: 0.3rem 0.5rem;
   font-size: 0.8125rem;
   text-align: center;
+  pointer-events: none;
 }
 
 .xq-captcha-slide-area {

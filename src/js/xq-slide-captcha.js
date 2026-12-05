@@ -1,5 +1,5 @@
 /*!
- * xq-slide-captcha v2.1.2 (https://xqkeji.cn/demo/xq-slide-captcha)
+ * xq-slide-captcha v2.1.3 (https://xqkeji.cn/demo/xq-slide-captcha)
  * Author xqkeji.cn
  * LICENSE AGPL-3.0-only
  * Copyright 2026 xqkeji.cn
@@ -2243,8 +2243,7 @@
     alert.textContent = DEFAULT_ERROR_TEXT;
     node.replaceChildren(alert);
   }
-  var OK_VISIBLE_MS = 3e3;
-  var ERROR_VISIBLE_MS = 2e3;
+  var VISIBLE_MS = 3e3;
   var FADE_MS = 150;
   var Message = class {
     constructor(dom, selectors) {
@@ -2275,7 +2274,7 @@
               target.hidden = true;
             }, FADE_MS)
           );
-        }, ok ? OK_VISIBLE_MS : ERROR_VISIBLE_MS)
+        }, VISIBLE_MS)
       );
     }
     hideOk() {
@@ -2451,8 +2450,13 @@
     }
     content.append(header);
     const body = el("div", "modal-body");
+    const messages = buildMessages(spec.messages);
     body.append(...spec.body.top ?? []);
-    body.append(...buildMessages(spec.messages));
+    if (spec.messages.container) {
+      spec.messages.container.append(...messages);
+    } else {
+      body.append(...messages);
+    }
     body.append(...spec.body.bottom ?? []);
     content.append(body);
     const footer = el("div", ["modal-footer", spec.footerClass].filter(Boolean).join(" "));
@@ -3503,6 +3507,7 @@
     return slide;
   }
   function shellSpec(options) {
+    const canvasWrap = buildCanvasWrap();
     return {
       id: SEL.modal.slice(1),
       kind: "slide",
@@ -3518,10 +3523,13 @@
       contentClass: SEL.content.slice(1),
       title: "\u5B89\u5168\u9A8C\u8BC1",
       close: { mode: "manual", class: SEL.close.slice(1) },
-      body: { top: [buildCanvasWrap()], bottom: [buildSlideArea(options)] },
+      body: { top: [canvasWrap], bottom: [buildSlideArea(options)] },
+      // 条塞进画布容器里相对图片定位（.xq-captcha-message 规则），滑轨高度变化就不会把提示挤走；
+      // 绝对定位后 Bootstrap 的 mt-* 不再参与布局，故类名里不带。
       messages: {
-        error: `alert alert-danger fade ${SEL.msgError.slice(1)} small text-center mt-2 mb-0`,
-        ok: `alert alert-success fade ${SEL.msgOk.slice(1)} small text-center mt-2 mb-0`
+        container: canvasWrap,
+        error: `alert alert-danger fade xq-captcha-message ${SEL.msgError.slice(1)} small text-center mb-0`,
+        ok: `alert alert-success fade xq-captcha-message ${SEL.msgOk.slice(1)} small text-center mb-0`
       },
       copyrightClass: `${SEL.copyright.slice(1)} link-secondary small`,
       refresh: {
@@ -3744,7 +3752,7 @@ bootstrap/js/dist/modal.js:
 xq-captcha-core/dist/logic.mjs:
 xq-captcha-core/dist/index.mjs:
   (*!
-   * xq-captcha-core v2.1.1 (https://xqkeji.cn/)
+   * xq-captcha-core v2.2.0 (https://xqkeji.cn/)
    * Author xqkeji.cn
    * LICENSE AGPL-3.0-only
    * Copyright 2026 xqkeji.cn
