@@ -1,5 +1,5 @@
 /*!
- * xq-slide-captcha v2.1.3 (https://xqkeji.cn/demo/xq-slide-captcha)
+ * xq-slide-captcha v2.1.5 (https://xqkeji.cn/demo/xq-slide-captcha)
  * Author xqkeji.cn
  * LICENSE AGPL-3.0-only
  * Copyright 2026 xqkeji.cn
